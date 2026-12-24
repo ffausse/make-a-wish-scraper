@@ -313,4 +313,87 @@ function convertJSONToHtmlTable(data, headers, title) {
 
 function saveOutputs(results) {
   fs.mkdirSync(OUTPUT_DIR, {
-    
+    recursive: true,
+  });
+
+  const teamHeaders = ["name", "donations"];
+  const memberHeaders = ["teamName", "memberName", "donations"];
+
+  const teamsCSV = arrayToCSV(results.teams, teamHeaders);
+  const membersCSV = arrayToCSV(results.members, memberHeaders);
+
+  const teamsHTML = convertJSONToHtmlTable(
+    results.teams,
+    teamHeaders,
+    "Équipes Desjardins"
+  );
+
+  const membersHTML = convertJSONToHtmlTable(
+    results.members,
+    memberHeaders,
+    "Participants Desjardins"
+  );
+
+  const files = {
+    "teams.csv": teamsCSV,
+    "members.csv": membersCSV,
+    "teams.txt": teamsCSV,
+    "members.txt": membersCSV,
+    "teams.html": teamsHTML,
+    "members.html": membersHTML,
+    "index.html": teamsHTML,
+  };
+
+  for (const [filename, content] of Object.entries(files)) {
+    fs.writeFileSync(
+      path.join(OUTPUT_DIR, filename),
+      content,
+      "utf8"
+    );
+
+    console.log(`Saved: output/${filename}`);
+  }
+}
+
+async function main() {
+  console.log("=================================");
+  console.log("Make-A-Wish Desjardins Scraper");
+  console.log(`Event ID: ${EVENT_ID}`);
+  console.log("=================================");
+
+  try {
+    const participants = await fetchAllParticipants();
+
+    console.log(
+      `Total participants retrieved: ${participants.length}`
+    );
+
+    const results = processParticipants(participants);
+
+    console.log(
+      `Desjardins teams found: ${results.teams.length}`
+    );
+
+    console.log(
+      `Desjardins participants found: ${results.members.length}`
+    );
+
+    const totalDonations = results.teams.reduce(
+      (sum, team) => sum + team.donations,
+      0
+    );
+
+    console.log(
+      `Participant donations total: $${totalDonations.toFixed(2)}`
+    );
+
+    saveOutputs(results);
+
+    console.log("Scraping completed successfully.");
+  } catch (error) {
+    console.error("Scraper failed:", error.message);
+    process.exitCode = 1;
+  }
+}
+
+main();
