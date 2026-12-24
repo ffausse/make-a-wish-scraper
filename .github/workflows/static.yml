@@ -28,7 +28,7 @@ jobs:
       - name: Install Puppeteer
         run: npm install puppeteer
       - name: TEST API
-        run: ./test-api
+        run: bash test-api
       - name: Run Puppeteer Script
         run: node scraper2.js
       - name: Setup Pages
