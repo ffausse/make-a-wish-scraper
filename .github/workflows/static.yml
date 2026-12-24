@@ -28,7 +28,7 @@ jobs:
       - name: Install Puppeteer
         run: npm install puppeteer
       - name: Run Puppeteer Script
-        run: node scraper.js
+        run: node scraper2.js
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload artifact
