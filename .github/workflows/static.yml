@@ -27,6 +27,8 @@ jobs:
           node-version: "18"
       - name: Install Puppeteer
         run: npm install puppeteer
+      - name: Test DonorDrive API
+        run: node test-api.js
       - name: Run Puppeteer Script
         run: node scraper2.js
       - name: Setup Pages
