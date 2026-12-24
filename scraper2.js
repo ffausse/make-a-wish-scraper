@@ -1,4 +1,3 @@
-const puppeteer = require("puppeteer");
 const fs = require("fs");
 const path = require("path");
 
@@ -6,20 +5,214 @@ const EVENT_ID = 1628;
 const BASE_URL = "https://makeawishca.donordrive.com";
 const OUTPUT_DIR = path.join(__dirname, "output");
 
+const PAGE_SIZE = 100;
+const REQUEST_DELAY_MS = 15000;
+const MAX_PAGES = 100;
+
+const TEAM_FILTER = "desjardins";
+
+const sleep = (ms) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchJSON(url) {
+  const response = await fetch(url, {
+    headers: {
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(30000),
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `API HTTP ${response.status} ${response.statusText}`
+    );
+  }
+
+  const data = await response.json();
+
+  return data;
+}
+
+async function fetchAllParticipants() {
+  const participants = [];
+  const seenIds = new Set();
+
+  let offset = 0;
+  let completed = false;
+
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const url =
+      `${BASE_URL}/api/1.3/events/${EVENT_ID}/participants` +
+      `?limit=${PAGE_SIZE}&offset=${offset}`;
+
+    console.log(
+      `Fetching participants: offset=${offset}, limit=${PAGE_SIZE}`
+    );
+
+    if (page > 0) {
+      await sleep(REQUEST_DELAY_MS);
+    }
+
+    const data = await fetchJSON(url);
+
+    if (!Array.isArray(data)) {
+      throw new Error(
+        "Unexpected API response: participants is not an array"
+      );
+    }
+
+    if (data.length === 0) {
+      console.log("No additional participants.");
+      completed = true;
+      break;
+    }
+
+    let newParticipants = 0;
+
+    for (const participant of data) {
+      const id = participant.participantID;
+
+      if (id == null) {
+        throw new Error(
+          "Participant without participantID received"
+        );
+      }
+
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        participants.push(participant);
+        newParticipants++;
+      }
+    }
+
+    console.log(
+      `Received ${data.length} participants, ` +
+      `${newParticipants} new.`
+    );
+
+    if (newParticipants === 0) {
+      throw new Error(
+        "Pagination returned only duplicate participants"
+      );
+    }
+
+    if (data.length < PAGE_SIZE) {
+      completed = true;
+      break;
+    }
+
+    offset += data.length;
+  }
+
+  if (!completed) {
+    throw new Error(
+      `Maximum pagination limit reached (${MAX_PAGES} pages)`
+    );
+  }
+
+  return participants;
+}
+
+function processParticipants(participants) {
+  const teamsMap = new Map();
+  const members = [];
+
+  for (const participant of participants) {
+    const teamName = participant.teamName ?? "";
+
+    if (
+      !teamName.toLowerCase().includes(TEAM_FILTER)
+    ) {
+      continue;
+    }
+
+    const teamId = participant.teamID;
+
+    if (teamId == null) {
+      console.warn(
+        `Skipping participant without teamID: ` +
+        `${participant.participantID}`
+      );
+      continue;
+    }
+
+    const donationAmount = Number(
+      participant.sumDonations ?? 0
+    );
+
+    if (!Number.isFinite(donationAmount)) {
+      throw new Error(
+        `Invalid donation amount for participant ` +
+        `${participant.participantID}`
+      );
+    }
+
+    if (!teamsMap.has(teamId)) {
+      teamsMap.set(teamId, {
+        id: teamId,
+        name: teamName,
+        donations: 0,
+        participants: 0,
+      });
+    }
+
+    const team = teamsMap.get(teamId);
+
+    team.donations += donationAmount;
+    team.participants++;
+
+    members.push({
+      teamName,
+      memberName: participant.displayName ?? "",
+      donations: donationAmount,
+    });
+  }
+
+  const teams = Array.from(teamsMap.values())
+    .map((team) => ({
+      name: team.name,
+      donations: Number(team.donations.toFixed(2)),
+    }))
+    .sort((a, b) =>
+      a.name.localeCompare(b.name, "fr-CA")
+    );
+
+  members.sort((a, b) => {
+    const teamComparison = a.teamName.localeCompare(
+      b.teamName,
+      "fr-CA"
+    );
+
+    if (teamComparison !== 0) {
+      return teamComparison;
+    }
+
+    return b.donations - a.donations;
+  });
+
+  return { teams, members };
+}
+
+function escapeCSV(value) {
+  if (value === null || value === undefined) {
+    return "";
+  }
+
+  const text = String(value);
+
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
 function arrayToCSV(data, headers) {
-  const escapeCSV = (value) => {
-    if (value === null || value === undefined) return "";
-
-    const text = String(value);
-
-    return `"${text.replace(/"/g, '""')}"`;
-  };
-
-  const rows = [headers.map(escapeCSV).join(",")];
+  const rows = [
+    headers.map(escapeCSV).join(","),
+  ];
 
   for (const row of data) {
     rows.push(
-      headers.map((header) => escapeCSV(row[header])).join(",")
+      headers
+        .map((header) => escapeCSV(row[header]))
+        .join(",")
     );
   }
 
@@ -35,15 +228,19 @@ function escapeHTML(value) {
     .replace(/'/g, "&#39;");
 }
 
-function convertJSONToHtmlTable(data, headers) {
+function convertJSONToHtmlTable(data, headers, title) {
   const tableHeaders = headers
-    .map((header) => `<th>${escapeHTML(header)}</th>`)
+    .map((header) =>
+      `<th>${escapeHTML(header)}</th>`
+    )
     .join("");
 
   const tableRows = data
     .map((row) => {
       const cells = headers
-        .map((header) => `<td>${escapeHTML(row[header])}</td>`)
+        .map((header) =>
+          `<td>${escapeHTML(row[header])}</td>`
+        )
         .join("");
 
       return `<tr>${cells}</tr>`;
@@ -54,12 +251,20 @@ function convertJSONToHtmlTable(data, headers) {
 <html lang="fr">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Make-A-Wish - Événement ${EVENT_ID}</title>
+  <meta name="viewport"
+        content="width=device-width, initial-scale=1">
+
+  <title>${escapeHTML(title)}</title>
+
   <style>
     body {
       font-family: Arial, sans-serif;
       margin: 20px;
+      color: #222;
+    }
+
+    h1 {
+      color: #007a53;
     }
 
     table {
@@ -69,21 +274,25 @@ function convertJSONToHtmlTable(data, headers) {
 
     th, td {
       border: 1px solid #ddd;
-      padding: 8px;
+      padding: 10px;
       text-align: left;
     }
 
     th {
-      background-color: #f2f2f2;
+      background-color: #007a53;
+      color: white;
     }
 
     tr:nth-child(even) {
-      background-color: #fafafa;
+      background-color: #f5f5f5;
     }
   </style>
 </head>
 <body>
-  <h1>Make-A-Wish - Événement ${EVENT_ID}</h1>
+  <h1>${escapeHTML(title)}</h1>
+
+  <p>Événement ${EVENT_ID}</p>
+
   <table>
     <thead>
       <tr>${tableHeaders}</tr>
@@ -92,252 +301,16 @@ function convertJSONToHtmlTable(data, headers) {
       ${tableRows}
     </tbody>
   </table>
-  ${data.length === 0 ? "<p>Aucune donnée disponible.</p>" : ""}
+
+  ${
+    data.length === 0
+      ? "<p>Aucune donnée disponible.</p>"
+      : ""
+  }
 </body>
 </html>`;
 }
 
-async function main() {
-  let browser;
-
-  try {
-    console.log(`Starting scraper for event ${EVENT_ID}...`);
-
-    browser = await puppeteer.launch({
-      headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"],
-    });
-
-    const page = await browser.newPage();
-
-    page.on("console", (msg) => {
-      if (["error", "warning"].includes(msg.type())) {
-        console.log(`[Browser ${msg.type()}] ${msg.text()}`);
-      }
-    });
-
-    page.on("pageerror", (error) => {
-      console.error("[Browser Page Error]", error.message);
-    });
-
-    const pageUrl =
-      `${BASE_URL}/index.cfm?` +
-      `fuseaction=donorDrive.search&filter=team&eventID=${EVENT_ID}`;
-
-    console.log("Opening event page...");
-
-    const navigationResponse = await page.goto(pageUrl, {
-      waitUntil: "domcontentloaded",
-      timeout: 60000,
-    });
-
-    console.log(
-      "Page HTTP status:",
-      navigationResponse?.status() ?? "unknown"
-    );
-
-    if (!navigationResponse?.ok()) {
-      throw new Error(
-        `Event page returned HTTP ${navigationResponse?.status()}`
-      );
-    }
-
-    console.log("Fetching teams and participants...");
-
-    const results = await page.evaluate(async (eventId) => {
-      const baseUrl = "https://makeawishca.donordrive.com";
-
-      const currentUnixTime = () => Date.now();
-
-      async function fetchJSON(url, description) {
-        const response = await fetch(url, {
-          credentials: "same-origin",
-          headers: {
-            Accept: "application/json",
-          },
-        });
-
-        if (!response.ok) {
-          const body = await response.text();
-
-          throw new Error(
-            `${description}: HTTP ${response.status} ${response.statusText}. ` +
-            `Response: ${body.slice(0, 300)}`
-          );
-        }
-
-        const contentType = response.headers.get("content-type") || "";
-
-        if (!contentType.includes("json")) {
-          throw new Error(
-            `${description}: Unexpected content type ${contentType}`
-          );
-        }
-
-        return response.json();
-      }
-
-      async function fetchTeamMembers(teams) {
-        const members = [];
-
-        for (const team of teams) {
-          console.log(`Getting team members for ${team.name}`);
-
-          const url =
-            `${baseUrl}/api/1.3/teams/${encodeURIComponent(team.id)}/participants` +
-            `?limit=10&offset=0` +
-            `&orderBy=${encodeURIComponent("sumDonations DESC, displayName ASC")}` +
-            `&_=${currentUnixTime()}`;
-
-          try {
-            const data = await fetchJSON(
-              url,
-              `Participants for ${team.name}`
-            );
-
-            if (!Array.isArray(data)) {
-              console.error(
-                `Invalid participants response for ${team.name}: ` +
-                JSON.stringify(data).slice(0, 300)
-              );
-              continue;
-            }
-
-            for (const member of data) {
-              members.push({
-                teamName: member.teamName ?? team.name,
-                memberName: member.displayName ?? "",
-                donations: member.sumDonations ?? 0,
-              });
-            }
-
-            console.log(
-              `Found ${data.length} participants for ${team.name}`
-            );
-          } catch (error) {
-            console.error(
-              `Failed to fetch participants for ${team.name}: ${error.message}`
-            );
-          }
-        }
-
-        return members;
-      }
-
-      const where = "(name LIKE '%desjardins%')";
-
-      const teamsUrl =
-        `${baseUrl}/api/1.1/events/${eventId}/teams` +
-        `?where=${encodeURIComponent(where)}` +
-        `&orderBy=${encodeURIComponent("name ASC")}` +
-        `&limit=100` +
-        `&_=${currentUnixTime()}`;
-
-      console.log("Fetching teams...");
-
-      const teamsData = await fetchJSON(teamsUrl, "Teams API");
-
-      if (!Array.isArray(teamsData)) {
-        throw new Error(
-          "Teams API returned an unexpected format: " +
-          JSON.stringify(teamsData).slice(0, 500)
-        );
-      }
-
-      const teams = teamsData.map((team) => ({
-        name: team.name ?? "",
-        donations: team.sumDonations ?? 0,
-        id: team.teamID,
-      }));
-
-      console.log(`Found ${teams.length} teams.`);
-
-      const members = await fetchTeamMembers(teams);
-
-      console.log(`Found ${members.length} participants.`);
-
-      return {
-        teams: teams.map((team) => ({
-          name: team.name,
-          donations: team.donations,
-        })),
-        members,
-      };
-    }, EVENT_ID);
-
-    const teamHeaders = ["name", "donations"];
-    const memberHeaders = ["teamName", "memberName", "donations"];
-
-    fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-
-    const teamsCSV = arrayToCSV(results.teams, teamHeaders);
-    const membersCSV = arrayToCSV(results.members, memberHeaders);
-
-    fs.writeFileSync(
-      path.join(OUTPUT_DIR, "teams.csv"),
-      teamsCSV,
-      "utf8"
-    );
-
-    fs.writeFileSync(
-      path.join(OUTPUT_DIR, "members.csv"),
-      membersCSV,
-      "utf8"
-    );
-
-    fs.writeFileSync(
-      path.join(OUTPUT_DIR, "teams.txt"),
-      teamsCSV,
-      "utf8"
-    );
-
-    fs.writeFileSync(
-      path.join(OUTPUT_DIR, "members.txt"),
-      membersCSV,
-      "utf8"
-    );
-
-    const teamsHTML = convertJSONToHtmlTable(
-      results.teams,
-      teamHeaders
-    );
-
-    const membersHTML = convertJSONToHtmlTable(
-      results.members,
-      memberHeaders
-    );
-
-    fs.writeFileSync(
-      path.join(OUTPUT_DIR, "teams.html"),
-      teamsHTML,
-      "utf8"
-    );
-
-    fs.writeFileSync(
-      path.join(OUTPUT_DIR, "members.html"),
-      membersHTML,
-      "utf8"
-    );
-
-    fs.writeFileSync(
-      path.join(OUTPUT_DIR, "index.html"),
-      teamsHTML,
-      "utf8"
-    );
-
-    console.log("Scraping completed successfully.");
-    console.log(`Teams: ${results.teams.length}`);
-    console.log(`Participants: ${results.members.length}`);
-    console.log(`Files saved to ${OUTPUT_DIR}`);
-  } catch (error) {
-    console.error("Scraper failed:", error.message);
-    process.exitCode = 1;
-  } finally {
-    if (browser) {
-      console.log("Closing browser...");
-      await browser.close();
-    }
-  }
-}
-
-main();
+function saveOutputs(results) {
+  fs.mkdirSync(OUTPUT_DIR, {
+    
